@@ -547,161 +547,177 @@ void PoSMiner(NodeContext& m_node)
 #ifdef ENABLE_WALLET
     }
 
-    CConnman* connman = m_node.connman.get();
-    CWallet* pwallet;
-    // ppctodo: deal with multiple wallets better
-    if (m_node.wallet_loader->getWallets().size() && gArgs.GetBoolArg("-minting", true))
-        pwallet = m_node.wallet_loader->getWallets()[0]->wallet();
-    else
+    // -disablewallet leaves the wallet loader unset.
+    if (!m_node.wallet_loader) {
+        LogPrintf("proof-of-stake minter disabled: wallet is disabled\n");
         return;
+    }
+
+    CConnman* connman = m_node.connman.get();
 
     LogPrintf("CPUMiner started for proof-of-stake\n");
     util::ThreadRename("peercoin-stake-minter");
 
-    unsigned int nExtraNonce = 0;
-
+    // State that outlives one pass. dest and pos_timio belong to the wallet
+    // tracked by setup_for and are recomputed when the minting wallet changes.
+    std::weak_ptr<CWallet> setup_for;
     CTxDestination dest;
-    // Compute timeout for pos as sqrt(numUTXO)
-    unsigned int pos_timio;
-    {
-        LOCK2(pwallet->cs_wallet, cs_main);
-        const std::string label = "mintkey";
-        pwallet->ForEachAddrBookEntry([&](const CTxDestination& _dest, const std::string& _label, bool _is_change, const std::optional<wallet::AddressPurpose>& _purpose) {
-            if (_is_change) return;
-            if (_label == label)
-                dest = _dest;
-        });
+    unsigned int pos_timio = 500;
+    unsigned int nExtraNonce = 0;
+    bool no_wallet_logged = false;
+    bool stop_minter = false;
 
-        if (std::get_if<CNoDestination>(&dest)) {
-            // create mintkey address
-            auto op_dest = pwallet->GetNewDestination(OutputType::LEGACY, label);
-            if (!op_dest)
-                throw std::runtime_error("Error: Keypool ran out, please call keypoolrefill first.");
-            dest = *op_dest;
+    // Set the mint warning and tell the UI, if it changed.
+    auto set_warning = [](const std::string& msg) {
+        if (strMintWarning != msg) {
+            strMintWarning = msg;
+            uiInterface.NotifyAlertChanged();
+        }
+    };
+
+    // One pass of the minter. Returns how long to sleep before the next pass.
+    // The wallet reference lives only inside this lambda, so it is released
+    // before every sleep and an unload never waits longer than one pass.
+    auto mint_once = [&]() -> std::chrono::milliseconds {
+        // Mint with the first loaded wallet. Looked up on every pass because
+        // wallets can be loaded and unloaded while the node runs. Declared
+        // first so that it is destroyed after every lock below is released.
+        std::shared_ptr<CWallet> minting_wallet;
+        if (wallet::WalletContext* context = m_node.wallet_loader->context()) {
+            const auto wallets = wallet::GetWallets(*context);
+            if (!wallets.empty()) minting_wallet = wallets.front();
+        }
+        if (!minting_wallet) {
+            if (!no_wallet_logged) {
+                LogPrintf("PoSMiner(): no wallet loaded, waiting\n");
+                no_wallet_logged = true;
+            }
+            set_warning(strMintEmpty);
+            return std::chrono::seconds(10);
+        }
+        no_wallet_logged = false;
+        CWallet* const pwallet = minting_wallet.get();
+
+        if (setup_for.lock() != minting_wallet) {
+            // First pass with this wallet: find or create its mintkey address
+            // and compute timeout for pos as sqrt(numUTXO).
+            LOCK2(pwallet->cs_wallet, cs_main);
+            dest = CNoDestination();
+            const std::string label = "mintkey";
+            pwallet->ForEachAddrBookEntry([&](const CTxDestination& _dest, const std::string& _label, bool _is_change, const std::optional<wallet::AddressPurpose>& _purpose) {
+                if (_is_change) return;
+                if (_label == label)
+                    dest = _dest;
+            });
+
+            if (std::get_if<CNoDestination>(&dest)) {
+                // create mintkey address
+                auto op_dest = pwallet->GetNewDestination(OutputType::LEGACY, label);
+                if (!op_dest) {
+                    LogPrintf("PoSMiner(): Keypool ran out, please call keypoolrefill first.\n");
+                    return std::chrono::seconds(10);
+                }
+                dest = *op_dest;
+            }
+
+            wallet::CoinsResult availableCoins;
+            CCoinControl coincontrol;
+            availableCoins = AvailableCoins(*pwallet, &coincontrol);
+            pos_timio = 500 + 30 * sqrt(availableCoins.Size());
+            LogPrintf("Set proof-of-stake timeout: %ums for %u UTXOs\n", pos_timio, availableCoins.Size());
+            setup_for = minting_wallet;
         }
 
-        wallet::CoinsResult availableCoins;
-        CCoinControl coincontrol;
-        availableCoins = AvailableCoins(*pwallet, &coincontrol);
-        pos_timio = 500 + 30 * sqrt(availableCoins.Size());
-        LogPrintf("Set proof-of-stake timeout: %ums for %u UTXOs\n", pos_timio, availableCoins.Size());
-    }
+        if (pwallet->IsLocked()) {
+            set_warning(strMintMessage);
+            return std::chrono::seconds(3);
+        }
 
-    try {
-        bool fNeedToClear = false;
-        while (true) {
-            while (pwallet->IsLocked()) {
-                if (strMintWarning != strMintMessage) {
-                    strMintWarning = strMintMessage;
-                    uiInterface.NotifyAlertChanged();
-                }
-                fNeedToClear = true;
-                if (!connman->interruptNet.sleep_for(std::chrono::seconds(3)))
-                    return;
-            }
+        if (Params().MiningRequiresPeers()) {
+            // Wait for the network to come online so we don't waste time mining
+            // on an obsolete chain. In regtest mode we expect to fly solo.
+            if (connman->GetNodeCount(ConnectionDirection::Both) == 0 || m_node.chainman->ActiveChainstate().IsInitialBlockDownload())
+                return std::chrono::seconds(10);
+        }
 
-            if (Params().MiningRequiresPeers()) {
-                // Busy-wait for the network to come online so we don't waste time mining
-                // on an obsolete chain. In regtest mode we expect to fly solo.
-                while(connman == nullptr || connman->GetNodeCount(ConnectionDirection::Both) == 0 || m_node.chainman->ActiveChainstate().IsInitialBlockDownload()) {
-                    while(connman == nullptr) {UninterruptibleSleep(1s);}
-                    if (!connman->interruptNet.sleep_for(std::chrono::seconds(10)))
-                        return;
-                    }
-            }
-            CBlockIndex* pindexPrev;
-            // Wait until the chain is nearly synced. Take cs_main only to read
-            // the tip: holding it across the sleep stalls validation, so the
-            // tip could never advance and the wait would never end.
-            while (true) {
-                double progress;
-                {
-                    LOCK(cs_main);
-                    pindexPrev = m_node.chainman->ActiveChain().Tip();
-                    progress = GuessVerificationProgress(Params().TxData(), pindexPrev);
-                }
-                if (progress >= 0.996) break;
-                LogPrintf("Minter thread sleeps while sync at %f\n", progress);
-                if (strMintWarning != strMintSyncMessage) {
-                    strMintWarning = strMintSyncMessage;
-                    uiInterface.NotifyAlertChanged();
-                }
-                fNeedToClear = true;
-                if (!connman->interruptNet.sleep_for(std::chrono::seconds(10)))
-                    return;
-            }
-            if (fNeedToClear) {
-                strMintWarning = strMintEmpty;
-                uiInterface.NotifyAlertChanged();
-                fNeedToClear = false;
-            }
+        // Wait until the chain is nearly synced. Take cs_main only to read
+        // the tip, never across a sleep.
+        CBlockIndex* pindexPrev;
+        double progress;
+        {
+            LOCK(cs_main);
+            pindexPrev = m_node.chainman->ActiveChain().Tip();
+            progress = GuessVerificationProgress(Params().TxData(), pindexPrev);
+        }
+        if (progress < 0.996) {
+            LogPrintf("Minter thread sleeps while sync at %f\n", progress);
+            set_warning(strMintSyncMessage);
+            return std::chrono::seconds(10);
+        }
+        set_warning(strMintEmpty);
 
-            //
-            // Create new block
-            //
-            bool fPoSCancel = false;
-            CBlock *pblock;
-            std::unique_ptr<CBlockTemplate> pblocktemplate;
+        //
+        // Create new block
+        //
+        bool fPoSCancel = false;
+        std::unique_ptr<CBlockTemplate> pblocktemplate;
+        {
+            LOCK2(pwallet->cs_wallet, cs_main);
+            try {
+                pblocktemplate = BlockAssembler(m_node.chainman->ActiveChainstate(), m_node.mempool.get()).CreateNewBlock(GetScriptForDestination(dest), pwallet, &fPoSCancel, &m_node, dest);
+            }
+            catch (const std::runtime_error &e)
+            {
+                LogPrintf("PeercoinMiner runtime error: %s\n", e.what());
+                return std::chrono::milliseconds(pos_timio);
+            }
+        }
 
+        if (!pblocktemplate.get())
+        {
+            if (fPoSCancel == true)
+                return std::chrono::milliseconds(pos_timio);
+            set_warning(strMintBlockMessage);
+            LogPrintf("Error in PeercoinMiner: Keypool ran out, please call keypoolrefill before restarting the mining thread\n");
+            stop_minter = true;
+            return std::chrono::seconds(10);
+        }
+        CBlock* pblock = &pblocktemplate->block;
+        IncrementExtraNonce(pblock, pindexPrev, nExtraNonce);
+
+        // peercoin: if proof-of-stake block found then process block
+        if (pblock->IsProofOfStake())
+        {
             {
                 LOCK2(pwallet->cs_wallet, cs_main);
-                try {
-                    pblocktemplate = BlockAssembler(m_node.chainman->ActiveChainstate(), m_node.mempool.get()).CreateNewBlock(GetScriptForDestination(dest), pwallet, &fPoSCancel, &m_node, dest);
-                }
-                catch (const std::runtime_error &e)
+                if (!SignBlock(*pblock, *pwallet))
                 {
-                    LogPrintf("PeercoinMiner runtime error: %s\n", e.what());
-                    continue;
+                    LogPrintf("PoSMiner(): failed to sign PoS block\n");
+                    return std::chrono::milliseconds(pos_timio);
                 }
             }
-
-            if (!pblocktemplate.get())
+            LogPrintf("CPUMiner : proof-of-stake block found %s\n", pblock->GetHash().ToString());
+            bool accepted = false;
+            try {
+                accepted = ProcessBlockFound(pblock, Params(), m_node);
+            }
+            catch (const std::runtime_error &e)
             {
-                if (fPoSCancel == true)
-                {
-                    if (!connman->interruptNet.sleep_for(std::chrono::milliseconds(pos_timio)))
-                        return;
-                    continue;
-                }
-                strMintWarning = strMintBlockMessage;
-                uiInterface.NotifyAlertChanged();
-                LogPrintf("Error in PeercoinMiner: Keypool ran out, please call keypoolrefill before restarting the mining thread\n");
-                if (!connman->interruptNet.sleep_for(std::chrono::seconds(10)))
-                   return;
-
-                return;
+                LogPrintf("PeercoinMiner runtime error: %s\n", e.what());
             }
-            pblock = &pblocktemplate->block;
-            IncrementExtraNonce(pblock, pindexPrev, nExtraNonce);
+            // Rest after a block that was accepted.
+            if (accepted)
+                return std::chrono::seconds(60 + GetRand(4)) + std::chrono::milliseconds(pos_timio);
+        }
+        return std::chrono::milliseconds(pos_timio);
+    };
 
-            // peercoin: if proof-of-stake block found then process block
-            if (pblock->IsProofOfStake())
-            {
-                {
-                    LOCK2(pwallet->cs_wallet, cs_main);
-                    if (!SignBlock(*pblock, *pwallet))
-                    {
-                        LogPrintf("PoSMiner(): failed to sign PoS block\n");
-                        continue;
-                    }
-                }
-                LogPrintf("CPUMiner : proof-of-stake block found %s\n", pblock->GetHash().ToString());
-                try {
-                    ProcessBlockFound(pblock, Params(), m_node);
-                    }
-                catch (const std::runtime_error &e)
-                {
-                    LogPrintf("PeercoinMiner runtime error: %s\n", e.what());
-                    continue;
-                }
-                // Rest for ~3 minutes after successful block to preserve close quick
-                if (!connman->interruptNet.sleep_for(std::chrono::seconds(60 + GetRand(4))))
-                    return;
-            }
-            if (!connman->interruptNet.sleep_for(std::chrono::milliseconds(pos_timio)))
+    try {
+        while (true) {
+            const std::chrono::milliseconds wait{mint_once()};
+            // Every pass ends here, so shutdown is noticed on every path.
+            if (!connman->interruptNet.sleep_for(wait) || stop_minter)
                 return;
-
-            continue;
         }
     }
     catch (::boost::thread_interrupted)
