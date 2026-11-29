@@ -99,3 +99,7 @@ the intended argument was the coinstake time for PoS and 0 for PoW.
 The wallet handling in `mint_once` itself: the `shared_ptr` is declared first
 so it is released after the locks, the `weak_ptr` detects a wallet change, and
 every path goes through the interruptible sleep.
+
+## Time of audit
+
+Audit performed after: https://github.com/NodePeer/NodePeer/commit/85d2fc3f855bb31a450fbe4802ae26fb08793fc5
