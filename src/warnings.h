@@ -12,6 +12,8 @@ struct bilingual_str;
 
 void SetMiscWarning(const bilingual_str& warning);
 void SetfLargeWorkInvalidChainFound(bool flag);
+/** Set the stake minter warning returned by GetWarnings(); an empty string clears it. Returns true if the warning changed. */
+bool SetMintWarning(const std::string& warning);
 /** Format a string that describes several potential problems detected by the core.
  * @param[in] verbose bool
  * - if true, get all warnings separated by <hr />
@@ -20,5 +22,4 @@ void SetfLargeWorkInvalidChainFound(bool flag);
  */
 bilingual_str GetWarnings(bool verbose);
 
-extern std::string strMintWarning;
 #endif // BITCOIN_WARNINGS_H

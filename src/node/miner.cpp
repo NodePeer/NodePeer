@@ -541,7 +541,7 @@ void PoSMiner(NodeContext& m_node)
     if (!gArgs.GetBoolArg("-minting", true) || !gArgs.GetBoolArg("-staking", true))
     {
 #endif
-        strMintWarning = strMintDisabledMessage;
+        SetMintWarning(strMintDisabledMessage);
         LogPrintf("proof-of-stake minter disabled\n");
         return;
 #ifdef ENABLE_WALLET
@@ -569,10 +569,7 @@ void PoSMiner(NodeContext& m_node)
 
     // Set the mint warning and tell the UI, if it changed.
     auto set_warning = [](const std::string& msg) {
-        if (strMintWarning != msg) {
-            strMintWarning = msg;
-            uiInterface.NotifyAlertChanged();
-        }
+        if (SetMintWarning(msg)) uiInterface.NotifyAlertChanged();
     };
 
     // One pass of the minter. Returns how long to sleep before the next pass.

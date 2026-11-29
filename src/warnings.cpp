@@ -15,7 +15,7 @@
 static GlobalMutex g_warnings_mutex;
 static bilingual_str g_misc_warnings GUARDED_BY(g_warnings_mutex);
 static bool fLargeWorkInvalidChainFound GUARDED_BY(g_warnings_mutex) = false;
-std::string strMintWarning;
+static std::string g_mint_warning GUARDED_BY(g_warnings_mutex);
 
 void SetMiscWarning(const bilingual_str& warning)
 {
@@ -27,6 +27,14 @@ void SetfLargeWorkInvalidChainFound(bool flag)
 {
     LOCK(g_warnings_mutex);
     fLargeWorkInvalidChainFound = flag;
+}
+
+bool SetMintWarning(const std::string& warning)
+{
+    LOCK(g_warnings_mutex);
+    if (g_mint_warning == warning) return false;
+    g_mint_warning = warning;
+    return true;
 }
 
 bilingual_str GetWarnings(bool verbose)
@@ -43,9 +51,9 @@ bilingual_str GetWarnings(bool verbose)
     }
 
     // peercoin: wallet lock warning for minting
-    if (strMintWarning != "")
+    if (!g_mint_warning.empty())
     {
-        warnings_concise = Untranslated(strMintWarning);
+        warnings_concise = Untranslated(g_mint_warning);
         warnings_verbose.emplace_back(warnings_concise);
     }
 
