@@ -212,4 +212,31 @@ BOOST_AUTO_TEST_CASE(sighash_from_data)
         BOOST_CHECK_MESSAGE(sh.GetHex() == sigHashHex, strTest);
     }
 }
+BOOST_AUTO_TEST_CASE(sighash_caching)
+{
+    // Hashes computed through a SigHashCache must equal uncached hashes.
+    for (int i = 0; i < 1000; ++i) {
+        CMutableTransaction mtx;
+        RandomTransaction(mtx, /*fSingle=*/InsecureRandBool());
+        const CTransaction tx{mtx};
+        const unsigned int in_index = InsecureRandRange(tx.vin.size());
+        const CAmount amount = InsecureRand32();
+        // One input never mixes sigversions, so fix it per cache.
+        const SigVersion sigversion = InsecureRandBool() ? SigVersion::BASE : SigVersion::WITNESS_V0;
+
+        // Alternate between a few scripts to get both hits and misses.
+        CScript scripts[3];
+        for (auto& s : scripts) RandomScript(s);
+
+        SigHashCache cache;
+        for (int j = 0; j < 50; ++j) {
+            const CScript& script_code = scripts[InsecureRandRange(3)];
+            const int hash_type = InsecureRandBool() ? int(InsecureRandBits(8)) : int(InsecureRand32());
+            const uint256 expected = SignatureHash(script_code, tx, in_index, hash_type, amount, sigversion, nullptr, nullptr);
+            const uint256 got = SignatureHash(script_code, tx, in_index, hash_type, amount, sigversion, nullptr, &cache);
+            BOOST_CHECK(expected == got);
+        }
+    }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

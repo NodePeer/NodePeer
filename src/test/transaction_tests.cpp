@@ -984,4 +984,40 @@ BOOST_AUTO_TEST_CASE(test_IsStandard)
     }
 }
 
+/** Sanity check the return value of SpendsNonAnchorWitnessProg for various output types. */
+BOOST_AUTO_TEST_CASE(spends_witness_prog)
+{
+    CCoinsView coins_dummy;
+    CCoinsViewCache coins(&coins_dummy);
+    CKey key;
+    key.MakeNewKey(true);
+    const CPubKey pubkey{key.GetPubKey()};
+
+    // Create a coin paying to spk; return a tx spending it with script_sig.
+    const auto spend = [&](const CScript& spk, const CScript& script_sig) {
+        CMutableTransaction tx_create;
+        tx_create.vout.emplace_back(COIN, spk);
+        AddCoins(coins, CTransaction{tx_create}, 0, false);
+        CMutableTransaction tx_spend;
+        tx_spend.vin.emplace_back(tx_create.GetHash(), 0, script_sig);
+        return CTransaction{tx_spend};
+    };
+    const auto push = [](const CScript& s) {
+        return CScript{} << std::vector<unsigned char>{s.begin(), s.end()};
+    };
+
+    const CScript p2pkh{GetScriptForDestination(PKHash{pubkey})};
+    const CScript p2wpkh{GetScriptForDestination(WitnessV0KeyHash{pubkey})};
+    const CScript p2sh_p2pkh{GetScriptForDestination(ScriptHash{p2pkh})};
+    const CScript p2sh_p2wpkh{GetScriptForDestination(ScriptHash{p2wpkh})};
+
+    // Legacy outputs are not witness programs.
+    BOOST_CHECK(!SpendsNonAnchorWitnessProg(spend(p2pkh, CScript{}), coins));
+    BOOST_CHECK(!SpendsNonAnchorWitnessProg(spend(p2sh_p2pkh, push(p2pkh)), coins));
+
+    // Native and P2SH-wrapped witness programs are detected.
+    BOOST_CHECK(SpendsNonAnchorWitnessProg(spend(p2wpkh, CScript{}), coins));
+    BOOST_CHECK(SpendsNonAnchorWitnessProg(spend(p2sh_p2wpkh, push(p2wpkh)), coins));
+}
+
 BOOST_AUTO_TEST_SUITE_END()

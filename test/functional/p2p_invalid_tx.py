@@ -39,8 +39,8 @@ class InvalidTxRequestTest(BitcoinTestFramework):
     def reconnect_p2p(self, **kwargs):
         """Tear down and bootstrap the P2P connection to the node.
 
-        The node gets disconnected several times in this test. This helper
-        method reconnects the p2p and restarts the network thread."""
+        This helper method reconnects the p2p and restarts the network
+        thread."""
         self.nodes[0].disconnect_p2ps()
         self.bootstrap_p2p(**kwargs)
 
@@ -73,18 +73,18 @@ class InvalidTxRequestTest(BitcoinTestFramework):
             tx = template.get_tx()
             node.p2ps[0].send_txs_and_test(
                 [tx], node, success=False,
-                expect_disconnect=template.expect_disconnect,
                 reject_reason=template.reject_reason,
             )
 
-            if template.expect_disconnect:
-                self.log.info("Reconnecting to peer")
-                self.reconnect_p2p()
+        # Invalid transactions never get a peer disconnected.
+        assert_equal(1, len(node.getpeerinfo()))
 
         # Make two p2p connections to provide the node with orphans
         # * p2ps[0] will send valid orphan txs (one with low fee)
-        # * p2ps[1] will send an invalid orphan tx (and is later disconnected for that)
+        # * p2ps[1] will send an invalid orphan tx (and is not disconnected for that)
         self.reconnect_p2p(num_connections=2)
+        # p2ps[0] connected first, so it has the lower peer id.
+        orphan_peer_id = min(p['id'] for p in node.getpeerinfo())
 
         self.log.info('Test orphan transaction handling ... ')
         # Create a root transaction that we withhold until all dependent transactions
@@ -131,6 +131,12 @@ class InvalidTxRequestTest(BitcoinTestFramework):
         with node.assert_debug_log(expected_msgs=["bad-txns-in-belowout"]):
             node.p2ps[0].send_txs_and_test([tx_withhold], node, success=True)
 
+        # A peer's orphans are reconsidered before its next message is
+        # processed, so a ping round trip on each peer (p2ps[0] first, since
+        # its orphan queues work for p2ps[1]) guarantees all are handled.
+        node.p2ps[0].sync_with_ping()
+        node.p2ps[1].sync_with_ping()
+
         # Transactions that should end up in the mempool
         expected_mempool = {
             t.hash
@@ -142,9 +148,9 @@ class InvalidTxRequestTest(BitcoinTestFramework):
         }
         # Transactions that do not end up in the mempool:
         # tx_orphan_2_no_fee, because it has too low fee (p2ps[0] is not disconnected for relaying that tx)
-        # tx_orphan_2_invalid, because it has negative fee (p2ps[1] is disconnected for relaying that tx)
+        # tx_orphan_2_invalid, because it has negative fee (p2ps[1] is not disconnected for relaying that tx)
 
-        self.wait_until(lambda: 1 == len(node.getpeerinfo()), timeout=12)  # p2ps[1] is no longer connected
+        assert_equal(2, len(node.getpeerinfo()))  # both peers are still connected
         assert_equal(expected_mempool, set(node.getrawmempool()))
 
         self.log.info('Test orphan pool overflow')
@@ -165,7 +171,7 @@ class InvalidTxRequestTest(BitcoinTestFramework):
             node.p2ps[0].send_txs_and_test([rejected_parent], node, success=False)
 
         self.log.info('Test that a peer disconnection causes erase its transactions from the orphan pool')
-        with node.assert_debug_log(['Erased 100 orphan tx from peer=25']):
+        with node.assert_debug_log([f'Erased 100 orphan tx from peer={orphan_peer_id}']):
             self.reconnect_p2p(num_connections=1)
 
         self.log.info('Test that a transaction in the orphan pool is included in a new tip block causes erase this transaction from the orphan pool')
