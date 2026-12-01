@@ -1095,8 +1095,21 @@ static RPCHelpMan verifychain()
     LOCK(cs_main);
 
     Chainstate& active_chainstate = chainman.ActiveChainstate();
-    return CVerifyDB().VerifyDB(
-               active_chainstate, chainman.GetParams().GetConsensus(), active_chainstate.CoinsTip(), check_level, check_depth) == VerifyDBResult::SUCCESS;
+    const VerifyDBResult result{CVerifyDB().VerifyDB(
+        active_chainstate, chainman.GetParams().GetConsensus(), active_chainstate.CoinsTip(), check_level, check_depth)};
+    switch (result) {
+    case VerifyDBResult::SUCCESS:
+        return true;
+    case VerifyDBResult::SKIPPED_MISSING_BLOCKS:
+        // Not corruption, but the requested range was not fully verified
+        // (assumeutxo-snapshot chainstate without the older block data).
+        // VerifyDB() has logged the height at which it stopped.
+    case VerifyDBResult::SKIPPED_L3_CHECKS:
+    case VerifyDBResult::CORRUPTED_BLOCK_DB:
+    case VerifyDBResult::INTERRUPTED:
+        break;
+    } // no default case, so the compiler can warn about missing cases
+    return false;
 },
     };
 }
